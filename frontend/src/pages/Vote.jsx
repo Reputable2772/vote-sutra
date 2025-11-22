@@ -162,7 +162,7 @@ export default function VotePage() {
         throw new Error('Missing private key.')
       }
 
-      const voteMessage = candidate.name
+      const voteMessage = `candidate:${candidate.name}`
       const signatureB64 = await signMessage(privateKey, voteMessage)
 
       const payload = {
@@ -266,10 +266,10 @@ export default function VotePage() {
                     {hasVoted
                       ? 'You have already voted.'
                       : !sessionActive
-                      ? 'Complete Voter ID and OTP to vote.'
-                      : selectedName === c.name && submitting
-                      ? 'Submitting your vote…'
-                      : 'Tap to vote'}
+                        ? 'Complete Voter ID and OTP to vote.'
+                        : selectedName === c.name && submitting
+                          ? 'Submitting your vote…'
+                          : 'Tap to vote'}
                   </span>
                 </div>
               </button>
@@ -292,13 +292,12 @@ export default function VotePage() {
           )}
 
           <div
-            className={`mt-3 min-h-[1.25rem] text-xs ${
-              messageType === 'ok'
+            className={`mt-3 min-h-[1.25rem] text-xs ${messageType === 'ok'
                 ? 'text-emerald-400'
                 : messageType === 'err'
-                ? 'text-rose-400'
-                : 'text-slate-400'
-            }`}
+                  ? 'text-rose-400'
+                  : 'text-slate-400'
+              }`}
           >
             {message}
           </div>

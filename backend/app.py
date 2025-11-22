@@ -6,6 +6,7 @@ import uuid
 import os
 from datetime import datetime, timedelta
 
+from collections import Counter
 from fastapi import FastAPI, HTTPException, Header
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
@@ -36,6 +37,7 @@ ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", OSError("Set your admin password"))
 
 with open("VoteLedger_abi.json") as f:
     CONTRACT_ABI = json.load(f)
+
 
 # ============================================================
 # DATABASE MODELS
@@ -83,6 +85,20 @@ class Candidate(Base):
     image_url = Column(String)    # NEW
 
 
+class ElectionState(Base):
+    """
+    Singleton table controlling election lifecycle.
+
+    is_open = True  → voting allowed, results locked
+    is_open = False → voting disabled, results viewable
+    """
+    __tablename__ = "election_state"
+    id = Column(Integer, primary_key=True)
+    is_open = Column(Boolean, default=True)
+    created_at = Column(DateTime, default=datetime.utcnow)
+    closed_at = Column(DateTime, nullable=True)
+
+
 Base.metadata.create_all(bind=engine)
 
 
@@ -93,28 +109,35 @@ Base.metadata.create_all(bind=engine)
 class EPICRequest(BaseModel):
     epic: str
 
+
 class OTPVerifyRequest(BaseModel):
     epic: str
     otp: str
 
+
 class OTPVerifyResponse(BaseModel):
     session_token: str
 
+
 class KeyRegistrationRequest(BaseModel):
     public_key: str  # base64(PEM)
+
 
 class VoteSubmitRequest(BaseModel):
     public_key: str
     message: str
     signature: str
 
+
 class CandidateAddRequest(BaseModel):
     name: str
     party: str
     image_url: str
 
+
 class CandidateRemoveRequest(BaseModel):
     name: str
+
 
 class LedgerEntryResponse(BaseModel):
     id: int
@@ -155,23 +178,22 @@ def canon_hash_public_key(public_key_b64: str) -> str:
     Canonical hashing: decode → load key → re-export canonical PEM → hash bytes.
     This guarantees CLI + backend match exactly.
     """
-
     # Step 1: decode base64 → PEM bytes
     try:
         pem_bytes = base64.b64decode(public_key_b64)
-    except:
+    except Exception:
         raise HTTPException(400, "Invalid base64(public key)")
 
     # Step 2: load key
     try:
         pub = serialization.load_pem_public_key(pem_bytes)
-    except:
+    except Exception:
         raise HTTPException(400, "Invalid PEM public key")
 
     # Step 3: export canonical PEM bytes
     canonical_pem = pub.public_bytes(
         serialization.Encoding.PEM,
-        serialization.PublicFormat.SubjectPublicKeyInfo
+        serialization.PublicFormat.SubjectPublicKeyInfo,
     )
 
     # Step 4: hash canonical form
@@ -188,12 +210,25 @@ def verify_rsa_signature(public_key_b64: str, message: str, signature_b64: str) 
             signature,
             message.encode("utf-8"),
             padding.PKCS1v15(),
-            hashes.SHA256()
+            hashes.SHA256(),
         )
         return True
     except Exception as e:
         print("[RSA VERIFY ERROR]", e)
         return False
+
+
+def get_election_state(dbs):
+    """
+    Ensure there is always exactly one ElectionState row.
+    """
+    state = dbs.query(ElectionState).first()
+    if not state:
+        state = ElectionState(is_open=True)
+        dbs.add(state)
+        dbs.commit()
+        dbs.refresh(state)
+    return state
 
 
 # ============================================================
@@ -203,12 +238,9 @@ def verify_rsa_signature(public_key_b64: str, message: str, signature_b64: str) 
 w3 = Web3(Web3.HTTPProvider(SEPOLIA_RPC))
 
 try:
-    with open("VoteLedger_abi.json") as f:
-        CONTRACT_ABI = json.load(f)
-
     contract = w3.eth.contract(
         address=Web3.to_checksum_address(CONTRACT_ADDRESS),
-        abi=CONTRACT_ABI
+        abi=CONTRACT_ABI,
     )
 except Exception as e:
     print("[WARN] Could not load contract:", e)
@@ -221,8 +253,11 @@ except Exception as e:
 
 app = FastAPI(
     title="Anonymous Voting Backend (Canonical Hashed Keys, Sepolia)",
-    version="5.0.0",
-    description="Public keys never stored; canonical hashing ensures end-to-end deterministic verification."
+    version="6.0.0",
+    description=(
+        "Public keys never stored; canonical hashing ensures end-to-end "
+        "deterministic verification. Election results locked until admin closes."
+    ),
 )
 
 app.add_middleware(
@@ -256,6 +291,7 @@ def request_otp(data: EPICRequest):
     record.otp_expires_at = expiry
     dbs.commit()
 
+    # In real system you’d email this; here it’s just logged for demo
     print(f"[OTP] EPIC={epic}, OTP={otp}")
     return {"detail": "OTP sent (printed in logs for demo)"}
 
@@ -280,7 +316,9 @@ def verify_otp(data: OTPVerifyRequest):
 
     token = str(uuid.uuid4())
     record.session_token = token
-    record.session_expires_at = datetime.utcnow() + timedelta(seconds=SESSION_EXPIRY_SECONDS)
+    record.session_expires_at = datetime.utcnow() + timedelta(
+        seconds=SESSION_EXPIRY_SECONDS
+    )
     dbs.commit()
 
     return OTPVerifyResponse(session_token=token)
@@ -293,7 +331,7 @@ def verify_otp(data: OTPVerifyRequest):
 @app.post("/registration/register-key")
 def register_key(
     data: KeyRegistrationRequest,
-    session_token: str = Header(None)
+    session_token: str = Header(None),
 ):
     if not session_token:
         raise HTTPException(401, "Missing session_token header")
@@ -330,6 +368,11 @@ def register_key(
 def submit_vote(data: VoteSubmitRequest):
     dbs = next(db())
 
+    # Check election is open
+    state = get_election_state(dbs)
+    if not state.is_open:
+        raise HTTPException(400, "Election is closed; no more votes accepted")
+
     if not verify_rsa_signature(data.public_key, data.message, data.signature):
         raise HTTPException(400, "Invalid RSA signature")
 
@@ -355,7 +398,7 @@ def submit_vote(data: VoteSubmitRequest):
     gas_estimate = contract.functions.appendVote(
         data.public_key,
         data.message,
-        data.signature
+        data.signature,
     ).estimate_gas({"from": from_addr})
 
     gas_limit = int(gas_estimate * 1.25)
@@ -364,13 +407,15 @@ def submit_vote(data: VoteSubmitRequest):
         tx = contract.functions.appendVote(
             data.public_key,
             data.message,
-            data.signature
-        ).build_transaction({
-            "from": from_addr,
-            "nonce": nonce,
-            "gas": gas_limit,
-            "gasPrice": w3.eth.gas_price
-        })
+            data.signature,
+        ).build_transaction(
+            {
+                "from": from_addr,
+                "nonce": nonce,
+                "gas": gas_limit,
+                "gasPrice": w3.eth.gas_price,
+            }
+        )
 
         signed = w3.eth.account.sign_transaction(tx, ETH_PRIVATE_KEY)
         tx_hash = w3.eth.send_raw_transaction(signed.raw_transaction)
@@ -383,7 +428,7 @@ def submit_vote(data: VoteSubmitRequest):
         key_hash=key_hash,
         message=data.message,
         signature=data.signature,
-        tx_hash=tx_hash.hex()
+        tx_hash=tx_hash.hex(),
     )
     dbs.add(entry)
 
@@ -396,7 +441,7 @@ def submit_vote(data: VoteSubmitRequest):
         "detail": "Vote recorded on-chain",
         "tx_hash": entry.tx_hash,
         "block_number": receipt.blockNumber,
-        "ledger_index": entry.id
+        "ledger_index": entry.id,
     }
 
 
@@ -407,7 +452,7 @@ def submit_vote(data: VoteSubmitRequest):
 @app.post("/admin/candidates/add")
 def admin_add_candidate(
     data: CandidateAddRequest,
-    admin_password: str = Header(None)
+    admin_password: str = Header(None),
 ):
     verify_admin(admin_password)
     dbs = next(db())
@@ -415,25 +460,27 @@ def admin_add_candidate(
     if dbs.query(Candidate).filter_by(name=data.name).first():
         raise HTTPException(400, "Candidate already exists")
 
-    dbs.add(Candidate(
-        name=data.name,
-        party=data.party,
-        image_url=data.image_url
-    ))
+    dbs.add(
+        Candidate(
+            name=data.name,
+            party=data.party,
+            image_url=data.image_url,
+        )
+    )
     dbs.commit()
 
     return {
         "detail": "Candidate added",
         "name": data.name,
         "party": data.party,
-        "image_url": data.image_url
+        "image_url": data.image_url,
     }
 
 
 @app.delete("/admin/candidates/remove")
 def admin_remove_candidate(
     data: CandidateRemoveRequest,
-    admin_password: str = Header(None)
+    admin_password: str = Header(None),
 ):
     verify_admin(admin_password)
     dbs = next(db())
@@ -456,21 +503,34 @@ def list_candidates():
         {
             "name": c.name,
             "party": c.party,
-            "image_url": c.image_url
+            "image_url": c.image_url,
         }
         for c in rows
     ]
 
 
 # ============================================================
-# LEDGER
+# LEDGER (RESULTS – LOCKED UNTIL ELECTION CLOSED)
 # ============================================================
 
 @app.get("/ledger/by-public-key", response_model=list[LedgerEntryResponse])
 def ledger_by_public_key(public_key_b64: str):
     dbs = next(db())
+
+    state = get_election_state(dbs)
+    if state.is_open:
+        raise HTTPException(
+            403,
+            "Election is still in progress; results are locked until admin closes it.",
+        )
+
     key_hash = canon_hash_public_key(public_key_b64)
-    rows = dbs.query(LedgerEntry).filter_by(key_hash=key_hash).order_by(LedgerEntry.id.asc()).all()
+    rows = (
+        dbs.query(LedgerEntry)
+        .filter_by(key_hash=key_hash)
+        .order_by(LedgerEntry.id.asc())
+        .all()
+    )
 
     return [
         LedgerEntryResponse(
@@ -479,7 +539,7 @@ def ledger_by_public_key(public_key_b64: str):
             message=r.message,
             signature=r.signature,
             timestamp=r.timestamp.isoformat(),
-            tx_hash=r.tx_hash
+            tx_hash=r.tx_hash,
         )
         for r in rows
     ]
@@ -488,6 +548,14 @@ def ledger_by_public_key(public_key_b64: str):
 @app.get("/ledger/full")
 def full_ledger():
     dbs = next(db())
+
+    state = get_election_state(dbs)
+    if state.is_open:
+        raise HTTPException(
+            403,
+            "Election is still in progress; results are locked until admin closes it.",
+        )
+
     rows = dbs.query(LedgerEntry).order_by(LedgerEntry.id.asc()).all()
     return [
         {
@@ -496,10 +564,135 @@ def full_ledger():
             "message": r.message,
             "signature": r.signature,
             "timestamp": r.timestamp.isoformat(),
-            "tx_hash": r.tx_hash
+            "tx_hash": r.tx_hash,
         }
         for r in rows
     ]
+
+
+# ============================================================
+# ADMIN: ELECTION LIFECYCLE (OPEN/CLOSE/RESET)
+# ============================================================
+
+@app.post("/admin/election/open")
+def admin_open_election(admin_password: str = Header(None)):
+    verify_admin(admin_password)
+    dbs = next(db())
+    state = get_election_state(dbs)
+    state.is_open = True
+    state.closed_at = None
+    dbs.commit()
+    return {"detail": "Election opened. Voting enabled, results locked."}
+
+
+@app.post("/admin/election/close")
+def admin_close_election(admin_password: str = Header(None)):
+    verify_admin(admin_password)
+    dbs = next(db())
+    state = get_election_state(dbs)
+    state.is_open = False
+    state.closed_at = datetime.utcnow()
+    dbs.commit()
+    return {"detail": "Election closed. Voting disabled, results can be viewed."}
+
+
+@app.post("/admin/election/reset")
+def admin_reset_election(admin_password: str = Header(None)):
+    """
+    Erase all data of previous elections and reset state.
+    This clears:
+      - ledger entries
+      - key registrations
+      - eligibility records
+      - candidates
+      - election state (reinitialized to open)
+    """
+    verify_admin(admin_password)
+    dbs = next(db())
+
+    # Delete all rows from election-related tables
+    dbs.query(LedgerEntry).delete()
+    dbs.query(KeyRegistration).delete()
+    dbs.query(Eligibility).delete()
+    dbs.query(Candidate).delete()
+    dbs.query(ElectionState).delete()
+
+    # Re-create fresh open election state
+    state = ElectionState(is_open=True)
+    dbs.add(state)
+
+    dbs.commit()
+
+    return {
+        "detail": "Election data reset. All previous data erased. New election is open.",
+    }
+
+@app.get("/results/summary")
+def results_summary():
+    dbs = next(db())
+
+    # Ensure election is closed
+    state = get_election_state(dbs)
+    if state.is_open:
+        raise HTTPException(
+            403,
+            "Election is still in progress; results are locked until admin closes it."
+        )
+
+    # Load all votes
+    rows = dbs.query(LedgerEntry).all()
+    if not rows:
+        return {"detail": "No votes cast"}
+
+    # Parse messages: expected format "candidate:<name>"
+    votes = []
+    for r in rows:
+        print(r.message)
+        msg = r.message.strip()
+        if msg.startswith("candidate:"):
+            candidate_name = msg.split("candidate:", 1)[1].strip()
+            votes.append(candidate_name)
+        else:
+            votes.append(msg)
+
+    tally = Counter(votes)
+    total = sum(tally.values())
+
+    summary = []
+    for name, count in tally.items():
+        summary.append({
+            "candidate": name,
+            "votes": count,
+            "percentage": round((count / total) * 100, 2)
+        })
+
+    # Sort by votes descending
+    summary.sort(key=lambda x: x["votes"], reverse=True)
+
+    return {
+        "total_votes": total,
+        "results": summary
+    }
+
+@app.get("/election/status")
+def election_status():
+    """
+    Returns current election state for frontends:
+
+      {
+        "is_open": true/false,
+        "election_over": true/false,
+        "closed_at": ISO8601 or null
+      }
+    """
+    dbs = next(db())
+    state = get_election_state(dbs)
+
+    return {
+        "is_open": state.is_open,
+        "election_over": (not state.is_open),
+        "closed_at": state.closed_at.isoformat() if state.closed_at else None,
+    }
 
 
 # ============================================================
@@ -510,7 +703,7 @@ def full_ledger():
 def root():
     return {
         "status": "ok",
-        "version": "5.0.0",
-        "message": "Anonymous Voting Backend (canonical hashed keys)",
-        "docs": "/docs"
+        "version": "6.0.0",
+        "message": "Anonymous Voting Backend (canonical hashed keys, admin-controlled election lifecycle)",
+        "docs": "/docs",
     }
