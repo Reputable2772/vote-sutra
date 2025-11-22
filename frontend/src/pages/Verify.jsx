@@ -76,7 +76,7 @@ export default function VerifyPage() {
     }
   }
 
-  const strip0x = (hash) => (hash || '').replace(/^0x/, '')
+  const add0x = (hash) => `0x${hash || ''}`
 
   return (
     <div className="grid gap-4 lg:grid-cols-[minmax(0,1.4fr)_minmax(0,0.9fr)]">
@@ -116,13 +116,12 @@ export default function VerifyPage() {
           </div>
 
           <div
-            className={`mt-3 min-h-[1.25rem] text-xs ${
-              statusType === 'ok'
+            className={`mt-3 min-h-[1.25rem] text-xs ${statusType === 'ok'
                 ? 'text-emerald-400'
                 : statusType === 'err'
-                ? 'text-rose-400'
-                : 'text-slate-400'
-            }`}
+                  ? 'text-rose-400'
+                  : 'text-slate-400'
+              }`}
           >
             {status}
           </div>
@@ -150,7 +149,7 @@ export default function VerifyPage() {
                   <div className="mt-1 text-[0.7rem] text-slate-300">
                     Transaction:{' '}
                     <a
-                      href={`https://sepolia.etherscan.io/tx/${strip0x(entry.tx_hash)}`}
+                      href={`https://sepolia.etherscan.io/tx/${add0x(entry.tx_hash)}`}
                       target="_blank"
                       rel="noreferrer"
                       className="break-all font-mono text-sky-400 hover:underline"
@@ -183,7 +182,7 @@ export default function VerifyPage() {
               <div>
                 Transaction:{' '}
                 <a
-                  href={`https://sepolia.etherscan.io/tx/${strip0x(ticket.tx_hash)}`}
+                  href={`https://sepolia.etherscan.io/tx/${add0x(ticket.tx_hash)}`}
                   target="_blank"
                   rel="noreferrer"
                   className="break-all font-mono text-sky-400 hover:underline"
