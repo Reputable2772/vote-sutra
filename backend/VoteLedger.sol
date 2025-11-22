@@ -4,6 +4,7 @@ pragma solidity ^0.8.20;
 contract VoteLedger {
     event VoteRecorded(
         uint256 index,
+        bytes32 indexed publicKeyHash,
         string publicKey,
         string message,
         string signature,
@@ -30,6 +31,7 @@ contract VoteLedger {
 
         emit VoteRecorded(
             count,
+            keccak256(bytes(publicKey)),
             publicKey,
             message,
             signature,

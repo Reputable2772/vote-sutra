@@ -34,24 +34,8 @@ OTP_EXPIRY_SECONDS = int(os.getenv("OTP_EXPIRY_SECONDS", "300"))
 SESSION_EXPIRY_SECONDS = int(os.getenv("SESSION_EXPIRY_SECONDS", "600"))
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", OSError("Set your admin password"))
 
-CONTRACT_ABI = json.loads("""
-[
-  {
-    "inputs": [
-      { "internalType": "string", "name": "publicKey", "type": "string" },
-      { "internalType": "string", "name": "message", "type": "string" },
-      { "internalType": "string", "name": "signature", "type": "string" }
-    ],
-    "name": "appendVote",
-    "outputs": [
-      { "internalType": "uint256", "name": "", "type": "uint256" }
-    ],
-    "stateMutability": "nonpayable",
-    "type": "function"
-  }
-]
-""")
-
+with open("VoteLedger_abi.json") as f:
+    CONTRACT_ABI = json.load(f)
 
 # ============================================================
 # DATABASE MODELS
@@ -219,6 +203,9 @@ def verify_rsa_signature(public_key_b64: str, message: str, signature_b64: str) 
 w3 = Web3(Web3.HTTPProvider(SEPOLIA_RPC))
 
 try:
+    with open("VoteLedger_abi.json") as f:
+        CONTRACT_ABI = json.load(f)
+
     contract = w3.eth.contract(
         address=Web3.to_checksum_address(CONTRACT_ADDRESS),
         abi=CONTRACT_ABI
